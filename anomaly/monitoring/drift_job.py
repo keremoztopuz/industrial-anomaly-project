@@ -17,6 +17,8 @@ Run: python -m anomaly.monitoring.drift_job
 """
 
 import json
+import time
+import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
@@ -26,6 +28,8 @@ from anomaly.settings import settings
 METADATA = "http://metadata.google.internal/computeMetadata/v1"
 LOGGING_API = "https://logging.googleapis.com/v2/entries:list"
 MAX_ENTRIES = 5000
+RETRY_ATTEMPTS = 3
+RETRY_DELAY_SECONDS = 5
 
 
 def metadata(path):
@@ -44,6 +48,26 @@ def build_filter(service, model_version, since):
         f'AND jsonPayload.model_version="{model_version}" '
         f'AND timestamp>="{since.strftime("%Y-%m-%dT%H:%M:%SZ")}"'
     )
+
+
+def is_retryable(status_code):
+    """Server errors and rate limits pass on their own; client errors do
+    not."""
+    return status_code >= 500 or status_code == 429
+
+
+def open_page(request):
+    """Send one Logging API request and return its JSON, retrying with a
+    doubling delay when the error is temporary."""
+    for attempt in range(RETRY_ATTEMPTS):
+        try:
+            with urllib.request.urlopen(request, timeout=60) as response:
+                return json.load(response)
+        except urllib.error.HTTPError as error:
+            is_last_attempt = attempt == RETRY_ATTEMPTS - 1
+            if not is_retryable(error.code) or is_last_attempt:
+                raise
+            time.sleep(RETRY_DELAY_SECONDS * 2 ** attempt)
 
 
 def fetch_predictions(project, token, log_filter):
@@ -68,8 +92,7 @@ def fetch_predictions(project, token, log_filter):
                 "Content-Type": "application/json",
             },
         )
-        with urllib.request.urlopen(request, timeout=60) as response:
-            page = json.load(response)
+        page = open_page(request)
         predictions += [
             entry["jsonPayload"] for entry in page.get("entries", [])
         ]
